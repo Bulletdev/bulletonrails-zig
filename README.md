@@ -227,9 +227,6 @@ src/
 
 ## 05 - Quick start
 
-<details>
-<summary>see details (click to expand)</summary>
-
 ```bash
 # Clone
 git clone https://github.com/bulletdev/bulletonrails-zig
@@ -282,8 +279,6 @@ zig build preprocessor -Doptimize=ReleaseFast
 # Run
 ./zig-out/bin/server index.bin 9999 2 96 50 200
 ```
-
-</details>
 
 ---
 
