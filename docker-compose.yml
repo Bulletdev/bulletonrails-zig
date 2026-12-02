@@ -1,39 +1,48 @@
-name: rinha-zig
+x-api: &api
+  build: .
+  network_mode: "none"
+  volumes:
+    - socks:/run/sock
+  ulimits:
+    nofile: { soft: 65535, hard: 65535 }
+    memlock: { soft: -1, hard: -1 }
 
 services:
-  haproxy:
-    image: haproxy:3.0-alpine
-    volumes:
-      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
-    ports:
-      - "9999:9999"
-    depends_on:
-      - api1
-      - api2
-    deploy:
-      resources:
-        limits:
-          cpus: "0.10"
-          memory: "20MB"
-
   api1:
-    image: michaelbullet/bulletonrails-zig:latest
-    hostname: api1
-    expose:
-      - "9999"
+    <<: *api
+    command: ["/server", "/index.bin", "/run/sock/api1.sock", "2", "96", "50", "200"]
+    cpuset: "0"
     deploy:
       resources:
-        limits:
-          cpus: "0.45"
-          memory: "160MB"
+        limits: { cpus: "0.49", memory: "165MB" }
 
   api2:
-    image: michaelbullet/bulletonrails-zig:latest
-    hostname: api2
-    expose:
-      - "9999"
+    <<: *api
+    command: ["/server", "/index.bin", "/run/sock/api2.sock", "2", "96", "50", "200"]
+    cpuset: "3"
     deploy:
       resources:
-        limits:
-          cpus: "0.45"
-          memory: "160MB"
+        limits: { cpus: "0.49", memory: "165MB" }
+
+  lb:
+    build: .
+    command: ["/lb", "9999", "/run/sock/api1.sock", "/run/sock/api2.sock"]
+    cpuset: "1,2"
+    ports:
+      - "9999:9999"
+    volumes:
+      - socks:/run/sock
+    ulimits:
+      nofile: { soft: 65535, hard: 65535 }
+    depends_on: [api1, api2]
+    deploy:
+      resources:
+        limits: { cpus: "0.02", memory: "16MB" }
+
+volumes:
+  socks:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=4m"

@@ -1,67 +1,63 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{
-        .preferred_optimize_mode = .ReleaseFast,
-    });
+    const optimize = b.standardOptimizeOption(.{});
 
-    const idx_embed_mod = b.createModule(.{
-        .root_source_file = b.path("resources/index_embed.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
+    const server_target = b.standardTargetOptions(.{ .default_target = .{
+        .cpu_arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .musl,
+    } });
 
-    const api_mod = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    api_mod.addImport("index_embed", idx_embed_mod);
+    const host_target = b.resolveTargetQuery(.{});
 
-    const api = b.addExecutable(.{
-        .name = "api",
-        .root_module = api_mod,
-    });
-
-    b.installArtifact(api);
-
-    const run_cmd = b.addRunArtifact(api);
-    run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
-
-    const run_step = b.step("run", "Run the API server on :9999");
-    run_step.dependOn(&run_cmd.step);
-
-    const bench_mod = b.createModule(.{
-        .root_source_file = b.path("src/bench_ivf.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    bench_mod.addImport("index_embed", idx_embed_mod);
-    const bench = b.addExecutable(.{
-        .name = "bench_ivf",
-        .root_module = bench_mod,
-    });
-    b.installArtifact(bench);
-
-    const bench_parse = b.addExecutable(.{
-        .name = "bench_parse",
+    const server = b.addExecutable(.{
+        .name = "server",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_parse.zig"),
-            .target = target,
+            .root_source_file = b.path("src/server.zig"),
+            .target = server_target,
+            .optimize = optimize,
+            .strip = true,
+        }),
+    });
+    b.installArtifact(server);
+
+    const lb = b.addExecutable(.{
+        .name = "lb",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/lb.zig"),
+            .target = server_target,
+            .optimize = optimize,
+            .single_threaded = true,
+            .strip = true,
+        }),
+    });
+    b.installArtifact(lb);
+
+    const preprocessor = b.addExecutable(.{
+        .name = "preprocessor",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/preprocessor.zig"),
+            .target = host_target,
             .optimize = optimize,
         }),
     });
-    b.installArtifact(bench_parse);
+    b.installArtifact(preprocessor);
 
-    const test_norm = b.addExecutable(.{
-        .name = "test_norm",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_norm.zig"),
-            .target = target,
+    const server_step = b.step("server", "Build the server + lb");
+    server_step.dependOn(&b.addInstallArtifact(server, .{}).step);
+    server_step.dependOn(&b.addInstallArtifact(lb, .{}).step);
+
+    const pre_step = b.step("preprocessor", "Build the preprocessor only");
+    pre_step.dependOn(&b.addInstallArtifact(preprocessor, .{}).step);
+
+    const test_step = b.step("test", "Run unit tests");
+    for ([_][]const u8{ "src/vec.zig", "src/index.zig", "src/knn.zig", "src/json.zig" }) |path| {
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(path),
+            .target = host_target,
             .optimize = optimize,
-        }),
-    });
-    b.installArtifact(test_norm);
+        }) });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
 }
