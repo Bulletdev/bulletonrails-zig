@@ -3,4 +3,5 @@ zig-out/
 build_index
 validate_index
 PLANO_RINHA.md
+OTIMIZACOES.md
 .zig-local/

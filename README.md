@@ -228,7 +228,7 @@ src/
 ## 05 - Quick start
 
 <details>
-<summary><kbd>see details (click to expand)</kbd></summary>
+<summary>see details (click to expand)</summary>
 
 ```bash
 # Clone
