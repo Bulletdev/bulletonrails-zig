@@ -1,25 +1,33 @@
-FROM debian:bookworm-slim AS builder
-RUN apt-get update && apt-get install -y wget xz-utils && rm -rf /var/lib/apt/lists/*
-RUN wget -nv https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz && \
-    tar xf zig-x86_64-linux-0.15.2.tar.xz && \
-    mv zig-x86_64-linux-0.15.2 /usr/local/zig && \
-    rm zig-x86_64-linux-0.15.2.tar.xz
-ENV PATH="/usr/local/zig:$PATH"
+# syntax=docker/dockerfile:1
+
+FROM --platform=$BUILDPLATFORM alpine:3.20 AS builder
+ARG TARGETARCH
+RUN apk add --no-cache curl xz
+RUN BARCH=$(uname -m) && \
+    curl -fsSL "https://ziglang.org/download/0.16.0/zig-${BARCH}-linux-0.16.0.tar.xz" -o /zig.tar.xz && \
+    mkdir -p /opt/zig && tar -xJf /zig.tar.xz -C /opt/zig --strip-components=1 && \
+    ln -s /opt/zig/zig /usr/local/bin/zig
 
 WORKDIR /app
-COPY . .
+COPY build.zig build.zig.zon ./
+COPY src ./src
+COPY resources ./resources
 
-# Generate IVF index if not committed (~90s). Skip if index.bin already exists.
-RUN if [ ! -f resources/index.bin ]; then \
-      zig build-exe tools/build_index.zig -O ReleaseFast --name build_index_tool && \
-      ./build_index_tool resources/references.json.gz resources/index.bin && \
-      rm -f build_index_tool; \
-    fi
+RUN zig build preprocessor -Doptimize=ReleaseFast && \
+    gunzip -c resources/references.json.gz > /tmp/references.json && \
+    ./zig-out/bin/preprocessor /tmp/references.json /app/index.bin 2560 200000 15 && \
+    rm /tmp/references.json
 
-# Build: static musl binary, AVX2+FMA (haswell = Mac Mini Intel target)
-RUN zig build --release=fast -Dtarget=x86_64-linux-musl -Dcpu=haswell
+RUN case "$TARGETARCH" in \
+      amd64) ZTARGET="x86_64-linux-musl"; ZCPU="haswell" ;; \
+      arm64) ZTARGET="aarch64-linux-musl"; ZCPU="baseline" ;; \
+      *) echo "unsupported arch: $TARGETARCH" >&2; exit 1 ;; \
+    esac && \
+    zig build server -Doptimize=ReleaseFast -Dtarget="$ZTARGET" -Dcpu="$ZCPU" && \
+    cp zig-out/bin/server /app/server && cp zig-out/bin/lb /app/lb
 
 FROM scratch
-COPY --from=builder /app/zig-out/bin/api /api
+COPY --from=builder /app/server /server
+COPY --from=builder /app/lb /lb
+COPY --from=builder /app/index.bin /index.bin
 EXPOSE 9999
-ENTRYPOINT ["/api"]
