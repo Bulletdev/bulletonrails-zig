@@ -2,3 +2,5 @@
 zig-out/
 build_index
 validate_index
+PLANO_RINHA.md
+.zig-local/
