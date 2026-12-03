@@ -50,7 +50,8 @@
 
 Submission for [Rinha de Backend 2026](https://github.com/zanfranceschi/rinha-de-backend-2026) - a competition to build a fraud detection API under extreme resource constraints (1 CPU, 350 MB).
 
-Receives a card transaction, decides in real time whether it is fraudulent using vector similarity search against 3M labeled reference transactions. Written in Zig 0.16.0 with zero allocations on the hot path, AVX2 inline assembly for SIMD distance computation, and a custom load balancer with fd-passing to eliminate proxy overhead.
+Receives a card transaction, decides in real time whether it is fraudulent using vector similarity search against 3M labeled reference transactions. 
+Written in Zig 0.16.0 with zero allocations on the hot path, AVX2 inline assembly for SIMD distance computation, and a custom load balancer with fd-passing to eliminate proxy overhead.
 
 ---
 
@@ -98,22 +99,22 @@ POST /transactions
 
 ### The 14 dimensions
 
-| idx | field                   | formula                                  |
-|-----|-------------------------|------------------------------------------|
-|  0  | `amount`                | `clamp(amount / 10000, 0, 1) * SCALE`   |
-|  1  | `installments`          | `clamp(installments / 12, 0, 1) * SCALE` |
-|  2  | `amount_vs_avg`         | `clamp(amount / avg, 0, 10) / 10 * SCALE`|
-|  3  | `hour_of_day`           | `hour / 23 * SCALE`                      |
-|  4  | `day_of_week`           | `dow / 6 * SCALE`                        |
-|  5  | `minutes_since_last_tx` | `clamp(min / 1440) * SCALE` or SENTINEL  |
-|  6  | `km_from_last_tx`       | `clamp(km / 1000) * SCALE` or SENTINEL   |
-|  7  | `km_from_home`          | `clamp(km / 1000) * SCALE`               |
-|  8  | `tx_count_24h`          | `clamp(count / 20) * SCALE`              |
-|  9  | `is_online`             | `SCALE` or `0`                           |
-| 10  | `card_present`          | `SCALE` or `0`                           |
-| 11  | `unknown_merchant`      | `SCALE` if not in known_merchants, else 0`|
-| 12  | `mcc_risk`              | lookup table, default 0.15               |
-| 13  | `avg_amount`            | `clamp(merch_avg / 10000) * SCALE`       |
+| idx | field                   | formula                                    |
+|-----|-------------------------|--------------------------------------------|
+|  0  | `amount`                | `clamp(amount / 10000, 0, 1) * SCALE`      |
+|  1  | `installments`          | `clamp(installments / 12, 0, 1) * SCALE`   |
+|  2  | `amount_vs_avg`         | `clamp(amount / avg, 0, 10) / 10 * SCALE`  |
+|  3  | `hour_of_day`           | `hour / 23 * SCALE`                        |
+|  4  | `day_of_week`           | `dow / 6 * SCALE`                          |
+|  5  | `minutes_since_last_tx` | `clamp(min / 1440) * SCALE` or SENTINEL    |
+|  6  | `km_from_last_tx`       | `clamp(km / 1000) * SCALE` or SENTINEL     |
+|  7  | `km_from_home`          | `clamp(km / 1000) * SCALE`                 |
+|  8  | `tx_count_24h`          | `clamp(count / 20) * SCALE`                |
+|  9  | `is_online`             | `SCALE` or `0`                             |
+| 10  | `card_present`          | `SCALE` or `0`                             |
+| 11  | `unknown_merchant`      | `SCALE` if not in known_merchants, else 0` |
+| 12  | `mcc_risk`              | lookup table, default 0.15                 |
+| 13  | `avg_amount`            | `clamp(merch_avg / 10000) * SCALE`         |
 
 ### SIMD block layout (pair-SoA, 8-wide)
 
@@ -150,10 +151,10 @@ fn dist8(qp: *const [PAIRS]I32x8, blk: *const Block) [8]i64 {
 ║  HTTP server         ║  Custom epoll single-thread + TCP thread pool        ║
 ║  Load balancer       ║  Custom fd-passing via SCM_RIGHTS unix seqpacket     ║
 ║  KNN search          ║  IVF K=2560 exact KNN, 3-phase confidence search     ║
-║  SIMD core           ║  AVX2 vpmaddwd inline asm, pair-SoA 8-wide blocks   ║
+║  SIMD core           ║  AVX2 vpmaddwd inline asm, pair-SoA 8-wide blocks    ║
 ║  JSON                ║  Sequential cursor parser, fast manual float parse   ║
-║  Index format        ║  Binary, 64-byte header, 64-byte aligned sections   ║
-║  Preprocessor        ║  K-means++ (sample=200k, 15 Lloyd iters)            ║
+║  Index format        ║  Binary, 64-byte header, 64-byte aligned sections    ║
+║  Preprocessor        ║  K-means++ (sample=200k, 15 Lloyd iters)             ║
 ║  Binary              ║  Static musl, stripped, FROM scratch                 ║
 ║  Container           ║  network_mode: none, cpuset, mlockall, busy poll     ║
 ╚══════════════════════╩══════════════════════════════════════════════════════╝
@@ -228,7 +229,7 @@ src/
 ## 05 - Quick start
 
 <details>
-<summary>Quick start</summary>
+<summary>Click to show</summary>
 
 ```bash
 # Clone
