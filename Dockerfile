@@ -13,9 +13,14 @@ COPY build.zig build.zig.zon ./
 COPY src ./src
 COPY resources ./resources
 
-RUN zig build preprocessor -Doptimize=ReleaseFast && \
+ARG INDEX_MODE=kdtree
+RUN zig build preprocessor kdpreproc -Doptimize=ReleaseFast && \
     gunzip -c resources/references.json.gz > /tmp/references.json && \
-    ./zig-out/bin/preprocessor /tmp/references.json /app/index.bin 2560 200000 15 && \
+    if [ "$INDEX_MODE" = "kdtree" ]; then \
+      ./zig-out/bin/kdpreproc /tmp/references.json /app/index.bin; \
+    else \
+      ./zig-out/bin/preprocessor /tmp/references.json /app/index.bin 2560 200000 15; \
+    fi && \
     rm /tmp/references.json
 
 RUN case "$TARGETARCH" in \
