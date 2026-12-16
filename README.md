@@ -25,7 +25,7 @@
 ║  bulletonrails-zig - Rinha de Backend 2026                      ║
 ╠═════════════════════════════════════════════════════════════════╣
 ║  Fraud detection API - exact KNN with AVX2 inline assembly      ║
-║  IVF K=2560 - pair-SoA vpmaddwd - epoll busy poll - fd-passing  ║
+║  Partitioned kd-tree - pair-SoA vpmaddwd - epoll busy poll      ║
 ║  1 CPU / 346 MB - 2 instances - zero alloc hot path             ║
 ╚═════════════════════════════════════════════════════════════════╝
 ```
@@ -64,7 +64,7 @@ POST /transactions
   json.zig - sequential single-pass parser
   ─────────────────
   Cursor-based: indexOfPos from current position.
-  Fast float parser (manual, no std.fmt.parseFloat).
+  std.fmt.parseFloat for numbers.
   Extracts 14 fields from nested JSON. Zero allocations.
         |
         v
@@ -75,17 +75,16 @@ POST /transactions
   Output: [16]i16 vector (14 dims + 2 padding lanes).
         |
         v
-  knn.zig - searchExact (3-phase KNN)
+  kdtree.zig - partitioned kd-tree search
   ─────────────────
-  Phase 1: selectClusters - find nearest centroids via
-           AVX2 vpmaddwd against centroid blocks.
-  Phase 2: scan seed clusters (default 2), check confidence.
-           If top-5 is unanimous + close -> early exit.
-           If cluster is pure (all legit or all fraud) -> fast path.
-           If verdict is clear + no opposing clusters nearby -> exit.
-  Phase 3: repair - bbox lower bound pruning, radius pruning,
-           sort candidates by lower bound, scan with budget limit.
-  Mathematically guarantees exact KNN.
+  Step 1: partitionKey - 8-bit key from categorical features
+          (has_last_tx, is_online, card_present, unknown_merchant,
+           mcc_risk_bucket, high_ratio, high_tx_count).
+  Step 2: search home partition via DFS with AABB pruning.
+          If top-5 is unanimous + confident -> early exit.
+  Step 3: sort remaining partitions by AABB lower bound,
+          search them in order with global Top5 pruning.
+  AVX2 vpmaddwd against pair-SoA blocks in leaves.
         |
         v
   server.zig - pre-built comptime response
@@ -150,11 +149,11 @@ fn dist8(qp: *const [PAIRS]I32x8, blk: *const Block) [8]i64 {
 ║  Language            ║  Zig 0.16.0                                          ║
 ║  HTTP server         ║  Custom epoll single-thread + TCP thread pool        ║
 ║  Load balancer       ║  Custom fd-passing via SCM_RIGHTS unix seqpacket     ║
-║  KNN search          ║  IVF K=2560 exact KNN, 3-phase confidence search     ║
+║  KNN search          ║  Partitioned kd-tree (192 partitions, AABB pruning)  ║
 ║  SIMD core           ║  AVX2 vpmaddwd inline asm, pair-SoA 8-wide blocks    ║
-║  JSON                ║  Sequential cursor parser, fast manual float parse   ║
-║  Index format        ║  Binary, 64-byte header, 64-byte aligned sections    ║
-║  Preprocessor        ║  K-means++ (sample=200k, 15 Lloyd iters)             ║
+║  JSON                ║  Sequential cursor parser, std.fmt.parseFloat        ║
+║  Index format        ║  Binary KDZ1, 64-byte aligned sections (99 MB)       ║
+║  Preprocessor        ║  Offline kd-tree builder per partition               ║
 ║  Binary              ║  Static musl, stripped, FROM scratch                 ║
 ║  Container           ║  network_mode: none, cpuset, mlockall, busy poll     ║
 ╚══════════════════════╩══════════════════════════════════════════════════════╝
@@ -217,11 +216,13 @@ src/
   server.zig       - HTTP server (epoll + TCP thread pool modes)
   lb.zig           - Load balancer with fd-passing
   fdpass.zig       - SCM_RIGHTS helpers (sendFd, recvFd, unix sockets)
-  knn.zig          - 3-phase KNN search (seed + confidence + repair)
+  kdtree.zig       - Partitioned kd-tree builder and DFS searcher
+  kdpreproc.zig    - Offline kd-tree index builder (KDZ1 binary format)
+  knn.zig          - IVF KNN search (legacy fallback backend)
   vec.zig          - AVX2 SIMD distance, vector quantization
-  json.zig         - Sequential JSON parser with fast float parse
-  index.zig        - Binary index format, mmap loader, buildSoA
-  preprocessor.zig - Offline K-means++ index builder
+  json.zig         - Sequential JSON parser
+  index.zig        - IVF binary index format, mmap loader
+  preprocessor.zig - Offline K-means++ index builder (legacy)
 ```
 
 ---
@@ -273,12 +274,13 @@ curl -s -X POST http://localhost:9999/transactions \
 
 ```bash
 # Requires Zig 0.16.0
-zig build test                   # run unit tests
-zig build server -Doptimize=ReleaseFast  # build server + lb
+zig build test                      # run unit tests
+zig build server -Doptimize=ReleaseFast   # build server + lb
+zig build kdpreproc -Doptimize=ReleaseFast # build kd-tree index builder
 
-# Generate index (needs references.json)
-zig build preprocessor -Doptimize=ReleaseFast
-./zig-out/bin/preprocessor references.json index.bin 2560 200000 15
+# Generate kd-tree index (needs references.json.gz)
+gunzip -c resources/references.json.gz > /tmp/references.json
+./zig-out/bin/kdpreproc /tmp/references.json index.bin
 
 # Run
 ./zig-out/bin/server index.bin 9999 2 96 50 200
@@ -296,23 +298,23 @@ zig build preprocessor -Doptimize=ReleaseFast
 Brute-force f32                    ->  baseline
 + IVF K=2560 cluster pruning       ->  visit <1% of vectors
 + pair-SoA vpmaddwd AVX2 asm       ->  7 cycles per 8 vectors
-+ 3-phase seed/confidence/repair   ->  most queries exit after 2 clusters
-+ cluster fast-path                ->  pure clusters skip scan entirely
-+ verdict-aware early exit         ->  skip repair when verdict is clear
-+ bbox lower bound + radius prune  ->  eliminate distant clusters cheaply
++ partitioned kd-tree (8-bit key)  ->  192 partitions, tight locality
++ AABB pruning per kd-tree node    ->  skip entire subtrees cheaply
++ home partition + early exit      ->  unanimous top-5 exits immediately
++ cross-partition AABB sort        ->  only visit partitions that can help
 ```
 
 ### Key design decisions
 
-**seed=2**: scan only the 2 nearest clusters before confidence check. ~90% of queries have unanimous top-5 (all legit or all fraud) within these 2 clusters and exit immediately. The repair phase catches edge cases.
+**Partitioned kd-tree over IVF**: the 8-bit partition key from categorical features (has_last_tx, is_online, card_present, unknown_merchant, mcc_risk_bucket, high_ratio, high_tx_count) splits 3M vectors into 192 partitions. Vectors within a partition share categorical features, so kd-tree nodes have tighter AABBs and prune more aggressively. This reduced p99 from 0.63ms (IVF) to 0.56ms.
 
-**CONFIDENT_DIST=1200^2**: aggressive early exit threshold. If the 5th-nearest neighbor is within distance 1200 and all 5 agree on the verdict, return without repair. Lower threshold = faster exit for easy queries.
+**LEAF_SIZE=256**: kd-tree leaves contain up to 256 vectors packed into pair-SoA blocks. Small enough for tight AABBs, large enough to amortize SIMD overhead.
 
-**repair_block_budget=2048**: limits the worst-case scan for borderline queries. Combined with bbox lower bound pruning and radius pruning, most repairs scan far fewer blocks.
+**Home partition first**: the query's own partition key identifies the most likely partition. If top-5 is unanimous with tight distances after searching home, skip all other partitions. Most queries exit here.
 
-**Cluster fast-path**: before any block scan, if the nearest centroid is very close AND its cluster is 100% one class (all legit or all fraud) with at least 5 vectors, return immediately by scanning just that one cluster. This eliminates the entire confidence/repair pipeline for the easiest queries.
+**AABB lower bound sorting**: remaining partitions are sorted by their root AABB lower bound to the query. Partitions whose lower bound exceeds the current worst distance in top-5 are skipped entirely.
 
-**Verdict-aware early exit**: after seed scan, if the verdict is already clear (<=1 fraud or >=4 fraud out of 5) and no unscanned cluster within bbox range contains the opposing class, return without repair.
+**Auto-detection**: server reads magic bytes from the index file (KDZ1 for kd-tree, RINH for IVF) and dispatches to the correct backend at runtime. Both backends coexist without config changes.
 
 ---
 

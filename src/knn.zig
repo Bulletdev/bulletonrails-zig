@@ -14,10 +14,9 @@ pub const MAX_K: usize = 16384;
 pub const MAX_SEED: usize = 64;
 pub const REPAIR_CAND_LIMIT: usize = 2048;
 
-pub const CONFIDENT_DIST: i64 = 1200 * 1200;
-pub const UNANIMOUS_DIST: i64 = 2000 * 2000;
+pub const CONFIDENT_DIST: i64 = 1400 * 1400;
 
-pub const DEFAULT_REPAIR_BLOCK_BUDGET: usize = 2048;
+pub const DEFAULT_REPAIR_BLOCK_BUDGET: usize = 4096;
 pub var repair_block_budget: usize = DEFAULT_REPAIR_BLOCK_BUDGET;
 
 const PREFETCH_AHEAD: usize = 2;
@@ -87,25 +86,13 @@ inline fn selectClusters(idx: *const Index, q: *const Vec, qp: *const [PAIRS]I32
 pub fn searchExact(idx: *const Index, q: *const Vec, seed: usize) Top5 {
     const nseed = @min(seed, @min(MAX_SEED, idx.k));
     const qp = vec.packQueryPairs(q);
-    const have_stats = idx.cluster_frauds.len == idx.k;
+
     const have_radius = idx.cluster_radius.len == idx.k;
     var cdist2: [MAX_K]i32 = undefined;
 
     var pd: [MAX_SEED]i64 = undefined;
     var pc: [MAX_SEED]u32 = undefined;
     selectClusters(idx, q, &qp, nseed, &pd, &pc, if (have_radius) cdist2[0..idx.k] else null);
-
-    // OPTIMIZATION 1: cluster-level fast path
-    // If nearest centroid is very close AND its cluster is pure, skip all scanning
-    if (have_stats and nseed > 0 and pd[0] <= CONFIDENT_DIST) {
-        const c0 = pc[0];
-        if (idx.cluster_frauds[c0] == 0 and idx.cluster_size[c0] >= vec.K) {
-            return scanAndReturn(idx, q, &qp, c0);
-        }
-        if (idx.cluster_frauds[c0] == idx.cluster_size[c0] and idx.cluster_size[c0] >= vec.K) {
-            return scanAndReturn(idx, q, &qp, c0);
-        }
-    }
 
     var top = Top5{};
     var scanned = std.mem.zeroes([MAX_K / 64]u64);
@@ -116,28 +103,9 @@ pub fn searchExact(idx: *const Index, q: *const Vec, seed: usize) Top5 {
     }
 
     const fc = top.fraudCount();
-    // OPTIMIZATION 2: relaxed confidence - unanimous top-5 with tight distance
     if ((fc == 0 or fc == vec.K) and top.worst() <= CONFIDENT_DIST) return top;
 
-    // OPTIMIZATION 3: verdict-aware early exit before repair
-    // If verdict is clear (<=1 fraud or >=4 fraud) and distance is reasonable,
-    // check if remaining clusters could change the verdict
-    if (have_stats and top.worst() <= UNANIMOUS_DIST) {
-        if (fc <= 1 or fc >= 4) {
-            var could_flip = false;
-            for (0..idx.k) |c| {
-                if ((scanned[c >> 6] >> @intCast(c & 63)) & 1 != 0) continue;
-                if (idx.block_off[c + 1] == idx.block_off[c]) continue;
-                const lb = bboxLowerBound(q, &idx.bbox_min[c], &idx.bbox_max[c]);
-                if (lb >= top.worst()) continue;
-                // This cluster could contribute neighbors - check if it has the opposing class
-                if (fc <= 1 and idx.cluster_frauds[c] != 0) { could_flip = true; break; }
-                if (fc >= 4 and idx.cluster_frauds[c] != idx.cluster_size[c]) { could_flip = true; break; }
-            }
-            if (!could_flip) return top;
-        }
-    }
-
+    const have_stats = idx.cluster_frauds.len == idx.k;
     const sqrt_worst: f64 = if (have_radius) @sqrt(@as(f64, @floatFromInt(top.worst()))) else 0;
     var cand: [REPAIR_CAND_LIMIT]Cand = undefined;
     var ncand: usize = 0;
@@ -179,12 +147,6 @@ pub fn searchExact(idx: *const Index, q: *const Vec, seed: usize) Top5 {
         if (nb >= budget) break;
         budget -= nb;
     }
-    return top;
-}
-
-inline fn scanAndReturn(idx: *const Index, q: *const Vec, qp: *const [PAIRS]I32x8, c: u32) Top5 {
-    var top = Top5{};
-    scanBlocks(idx, q, qp, idx.block_off[c], idx.block_off[c + 1], &top);
     return top;
 }
 

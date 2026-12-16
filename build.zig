@@ -51,8 +51,21 @@ pub fn build(b: *std.Build) void {
     const pre_step = b.step("preprocessor", "Build the preprocessor only");
     pre_step.dependOn(&b.addInstallArtifact(preprocessor, .{}).step);
 
+    const kdpreproc = b.addExecutable(.{
+        .name = "kdpreproc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kdpreproc.zig"),
+            .target = host_target,
+            .optimize = optimize,
+        }),
+    });
+    b.installArtifact(kdpreproc);
+
+    const kd_step = b.step("kdpreproc", "Build the kd-tree preprocessor");
+    kd_step.dependOn(&b.addInstallArtifact(kdpreproc, .{}).step);
+
     const test_step = b.step("test", "Run unit tests");
-    for ([_][]const u8{ "src/vec.zig", "src/index.zig", "src/knn.zig", "src/json.zig" }) |path| {
+    for ([_][]const u8{ "src/vec.zig", "src/index.zig", "src/knn.zig", "src/json.zig", "src/kdtree.zig" }) |path| {
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = host_target,

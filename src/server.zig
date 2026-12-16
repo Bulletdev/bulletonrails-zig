@@ -6,6 +6,8 @@ const posix = std.posix;
 const vec = @import("vec.zig");
 const index = @import("index.zig");
 const knn = @import("knn.zig");
+const kdtree = @import("kdtree.zig");
+const kdpreproc = @import("kdpreproc.zig");
 const json = @import("json.zig");
 const fdpass = @import("fdpass.zig");
 
@@ -22,8 +24,13 @@ const EpollParams = extern struct {
 
 // --- Global state ---
 
-var g_index: index.Index = undefined;
-var g_seed: usize = 2;
+const SearchBackend = union(enum) {
+    ivf: index.Index,
+    kd: kdtree.KdIndex,
+};
+
+var g_backend: SearchBackend = undefined;
+var g_seed: usize = 12;
 var g_busy_us: u32 = 50;
 var g_epoll_timeout_us: i64 = 1000;
 
@@ -58,23 +65,33 @@ pub fn main(init: std.process.Init) !void {
     );
     file.close(io);
 
-    g_index = try index.Index.load(mapped);
-    try g_index.buildClusterStats(gpa);
+    if (size >= 4 and std.mem.eql(u8, mapped[0..4], &kdpreproc.MAGIC)) {
+        const kdi = try kdpreproc.loadKdIndex(mapped);
+        std.debug.print("loaded kd-tree index: n={d} partitions={d} nodes={d} blocks={d}\n", .{ kdi.n, kdi.n_parts, kdi.nodes.len, kdi.blocks.len });
+        g_backend = .{ .kd = kdi };
+    } else {
+        var ivf = try index.Index.load(mapped);
+        try ivf.buildClusterStats(gpa);
+        std.debug.print("loaded IVF index: n={d} k={d}\n", .{ ivf.n, ivf.k });
+        g_backend = .{ .ivf = ivf };
+    }
 
-    // Warmup: touch all pages, lock memory, run synthetic queries
     warmIndex();
     _ = linux.mlockall(.{ .CURRENT = true, .FUTURE = true });
     warmupQueries(io, 900);
 
     ignoreSigpipe();
 
-    // Dispatch based on listen argument: path = unix socket (epoll), number = TCP (threads)
+    const n_desc = switch (g_backend) {
+        .ivf => |i| i.n,
+        .kd => |k| k.n,
+    };
     if (listen.len > 0 and listen[0] == '/') {
-        std.debug.print("server: n={d} k={d} seed={d} mode=epoll ctrl={s}\n", .{ g_index.n, g_index.k, g_seed, listen });
+        std.debug.print("server: n={d} seed={d} mode=epoll ctrl={s}\n", .{ n_desc, g_seed, listen });
         try runEpoll(gpa, listen);
     } else {
         const port = try std.fmt.parseInt(u16, listen, 10);
-        std.debug.print("server: n={d} k={d} seed={d} mode=tcp port={d} workers={d}\n", .{ g_index.n, g_index.k, g_seed, port, workers });
+        std.debug.print("server: n={d} seed={d} mode=tcp port={d} workers={d}\n", .{ n_desc, g_seed, port, workers });
         try runThreadPool(port, workers);
     }
 }
@@ -83,14 +100,24 @@ pub fn main(init: std.process.Init) !void {
 
 fn warmIndex() void {
     var sum: usize = 0;
-    touchPages(std.mem.sliceAsBytes(g_index.centroids), &sum);
-    touchPages(std.mem.sliceAsBytes(g_index.centroid_blocks), &sum);
-    touchPages(std.mem.sliceAsBytes(g_index.bbox_min), &sum);
-    touchPages(std.mem.sliceAsBytes(g_index.bbox_max), &sum);
-    touchPages(std.mem.sliceAsBytes(g_index.block_off), &sum);
-    touchPages(std.mem.sliceAsBytes(g_index.vector_blocks), &sum);
-    touchPages(g_index.labels, &sum);
-    touchPages(std.mem.sliceAsBytes(g_index.orig), &sum);
+    switch (g_backend) {
+        .ivf => |idx| {
+            touchPages(std.mem.sliceAsBytes(idx.centroids), &sum);
+            touchPages(std.mem.sliceAsBytes(idx.centroid_blocks), &sum);
+            touchPages(std.mem.sliceAsBytes(idx.bbox_min), &sum);
+            touchPages(std.mem.sliceAsBytes(idx.bbox_max), &sum);
+            touchPages(std.mem.sliceAsBytes(idx.block_off), &sum);
+            touchPages(std.mem.sliceAsBytes(idx.vector_blocks), &sum);
+            touchPages(idx.labels, &sum);
+            touchPages(std.mem.sliceAsBytes(idx.orig), &sum);
+        },
+        .kd => |idx| {
+            touchPages(std.mem.sliceAsBytes(idx.nodes), &sum);
+            touchPages(std.mem.sliceAsBytes(idx.blocks), &sum);
+            touchPages(idx.labels, &sum);
+            touchPages(std.mem.sliceAsBytes(idx.orig), &sum);
+        },
+    }
     std.mem.doNotOptimizeAway(sum);
 }
 
@@ -117,7 +144,7 @@ fn warmupQueries(io: std.Io, ms: i64) void {
             rng ^= rng << 17;
             qv[i] = @intCast((rng >> 16) % 10001);
         }
-        const top = knn.searchExact(&g_index, &qv, g_seed);
+        const top = doSearch(&qv);
         std.mem.doNotOptimizeAway(top.dist[0]);
     }
 }
@@ -233,29 +260,10 @@ fn drainCtrl(ctrl_fd: i32) void {
 }
 
 fn openClient(fd: i32, prefix: []const u8) void {
-    if (fd < 0 or @as(usize, @intCast(fd)) >= MAX_FD) {
+    if (fd < 0 or @as(usize, @intCast(fd)) >= MAX_FD or g_nfree == 0) {
         _ = linux.close(fd);
         return;
     }
-    // Fast path: if prefix already contains a complete request, process without epoll
-    if (prefix.len > 0) {
-        if (headerEnd(prefix)) |he| {
-            const head = prefix[0..he];
-            const req = parseHead(head);
-            var body_len: usize = 0;
-            if (req.is_post) body_len = contentLength(head) orelse 0;
-            const total = he + body_len;
-            if (prefix.len >= total) {
-                const resp = route(req, prefix[he..total]);
-                _ = linux.write(fd, resp.ptr, resp.len);
-                if (!req.keep_alive or prefix.len == total) {
-                    _ = linux.close(fd);
-                    return;
-                }
-            }
-        }
-    }
-    if (g_nfree == 0) { _ = linux.close(fd); return; }
     setNonBlock(fd);
     g_nfree -= 1;
     const slot = g_free[g_nfree];
@@ -462,10 +470,17 @@ const Req = struct {
     keep_alive: bool,
 };
 
+inline fn doSearch(q: *const vec.Vec) vec.Top5 {
+    return switch (g_backend) {
+        .ivf => |*idx| knn.searchExact(idx, q, g_seed),
+        .kd => |*idx| kdtree.search(idx, q),
+    };
+}
+
 fn route(req: Req, body: []const u8) []const u8 {
     if (req.is_post and req.target_ok) {
         const q = json.parseToVector(body) catch return responses[0];
-        const top = knn.searchExact(&g_index, &q, g_seed);
+        const top = doSearch(&q);
         return responses[top.fraudCount()];
     }
     if (!req.is_post and req.target_ok) return ready_response;
@@ -473,28 +488,7 @@ fn route(req: Req, body: []const u8) []const u8 {
 }
 
 fn headerEnd(b: []const u8) ?usize {
-    if (b.len < 4) return null;
-    const VL = 32;
-    const cr: @Vector(VL, u8) = @splat('\r');
-    var i: usize = 0;
-    while (i + VL + 3 <= b.len) : (i += VL) {
-        const chunk: @Vector(VL, u8) = b[i..][0..VL].*;
-        const mask = chunk == cr;
-        var bits = @as(u32, @bitCast(mask));
-        while (bits != 0) {
-            const bit: u5 = @intCast(@ctz(bits));
-            const pos = i + bit;
-            if (pos + 3 < b.len and
-                b[pos + 1] == '\n' and b[pos + 2] == '\r' and b[pos + 3] == '\n')
-                return pos + 4;
-            bits &= bits - 1;
-        }
-    }
-    while (i + 3 < b.len) : (i += 1) {
-        if (b[i] == '\r' and b[i + 1] == '\n' and b[i + 2] == '\r' and b[i + 3] == '\n')
-            return i + 4;
-    }
-    return null;
+    return if (std.mem.indexOf(u8, b, "\r\n\r\n")) |i| i + 4 else null;
 }
 
 fn parseHead(head: []const u8) Req {

@@ -77,23 +77,15 @@ fn afterKey(body: []const u8, from: usize, key: []const u8) ParseError!usize {
 
 fn num(body: []const u8, cur: *usize, key: []const u8) ParseError!f64 {
     var i = try afterKey(body, cur.*, key);
-    var neg = false;
-    if (i < body.len and body[i] == '-') { neg = true; i += 1; }
-    var int: u64 = 0;
-    while (i < body.len and body[i] >= '0' and body[i] <= '9') : (i += 1)
-        int = int * 10 + (body[i] - '0');
-    var frac: u64 = 0;
-    var fdiv: f64 = 1;
-    if (i < body.len and body[i] == '.') {
-        i += 1;
-        while (i < body.len and body[i] >= '0' and body[i] <= '9') : (i += 1) {
-            frac = frac * 10 + (body[i] - '0');
-            fdiv *= 10;
+    const start = i;
+    while (i < body.len) : (i += 1) {
+        switch (body[i]) {
+            ',', '}', ']' => break,
+            else => {},
         }
     }
     cur.* = i;
-    const v = @as(f64, @floatFromInt(int)) + @as(f64, @floatFromInt(frac)) / fdiv;
-    return if (neg) -v else v;
+    return std.fmt.parseFloat(f64, body[start..i]) catch return error.Malformed;
 }
 
 fn str(body: []const u8, cur: *usize, key: []const u8) ParseError![]const u8 {
